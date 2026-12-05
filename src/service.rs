@@ -76,9 +76,51 @@ impl Service {
         SCPD::from_url(&self.scpd_url(url), self.service_type().clone()).await
     }
 
+    /// Execute some UPnP Action on this service, with its arguments as name/value pairs.
+    ///
+    /// Like [`action`](Service::action), but the values are escaped for XML, so they may
+    /// contain `<`, `&` or quotes; e.g. the DIDL-Lite metadata of `SetAVTransportURI`.
+    /// Argument names must be plain XML names (letters, digits, `_`, `-`, `.`; not
+    /// starting with a digit, `-` or `.`), as all UPnP argument names are.
+    ///
+    /// # Example usage:
+    ///
+    /// ```rust,no_run
+    /// # async fn av_transport_example(device: rupnp::Device) -> Result<(), rupnp::Error> {
+    /// use rupnp::ssdp::URN;
+    ///
+    /// let urn = URN::service("schemas-upnp-org", "AVTransport", 1);
+    /// let service = device.find_service(&urn).expect("service exists");
+    ///
+    /// let metadata = r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">…</DIDL-Lite>"#;
+    /// service
+    ///     .action_with_args(
+    ///         device.url(),
+    ///         "SetAVTransportURI",
+    ///         [
+    ///             ("InstanceID", "0"),
+    ///             ("CurrentURI", "http://192.168.1.10/a.flac?x=1&y=2"),
+    ///             ("CurrentURIMetaData", metadata),
+    ///         ],
+    ///     )
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn action_with_args<'a>(
+        &self,
+        url: &Uri,
+        action: &str,
+        args: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<HashMap<String, String>> {
+        let payload = args_to_xml(args)?;
+        self.action(url, action, &payload).await
+    }
+
     /// Execute some UPnP Action on this service.
     /// The URL is usually obtained by the device this service was found on.
-    /// The payload is xml-formatted data.
+    /// The payload is xml-formatted data; values in it must be escaped by the caller
+    /// (see [`action_with_args`](Service::action_with_args), which does that).
     ///
     /// # Example usage:
     ///
@@ -586,6 +628,27 @@ async fn parse_notify(
     }
 }
 
+/// The arguments of an action as XML elements, with escaped values.
+fn args_to_xml<'a>(args: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<String> {
+    let mut xml = String::new();
+    for (name, value) in args {
+        if !is_plain_xml_name(name) {
+            return Err(Error::ParseError("invalid action argument name"));
+        }
+        let value = quick_xml::escape::escape(value);
+        xml.push_str(&format!("<{name}>{value}</{name}>"));
+    }
+    Ok(xml)
+}
+
+/// Whether `name` is an XML name of the plain kind UPnP uses for arguments: ASCII
+/// letters, digits, `_`, `-` and `.`, not starting with a digit, `-` or `.`.
+fn is_plain_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn replace_url_path(url: &Uri, path: &PathAndQuery) -> Uri {
     let mut parts = url.clone().into_parts();
     parts.path_and_query = Some(path.clone());
@@ -946,5 +1009,46 @@ mod renewal_tests {
         assert_eq!(granted_timeout(&headers("Second-x"), 300), secs(300));
         assert_eq!(granted_timeout(&headers("Minute-5"), 300), secs(300));
         assert_eq!(granted_timeout(&HeaderMap::new(), 300), secs(300));
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::args_to_xml;
+
+    #[test]
+    fn values_are_escaped() {
+        let didl = r#"<DIDL-Lite xmlns="urn:x"><item id="1">Tom & Jerry's</item></DIDL-Lite>"#;
+        let xml = args_to_xml([("InstanceID", "0"), ("CurrentURIMetaData", didl)]).unwrap();
+        assert_eq!(
+            xml,
+            "<InstanceID>0</InstanceID><CurrentURIMetaData>&lt;DIDL-Lite xmlns=&quot;urn:x&quot;&gt;&lt;item id=&quot;1&quot;&gt;Tom &amp; Jerry&apos;s&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>"
+        );
+        // What a device's XML parser reads back is the original value.
+        let wrapped = format!("<a>{}</a>", xml);
+        let doc = roxmltree::Document::parse(&wrapped).unwrap();
+        let value = doc
+            .root_element()
+            .last_element_child()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(value, didl);
+    }
+
+    #[test]
+    fn empty_values_and_no_arguments() {
+        assert_eq!(args_to_xml([("Speed", "")]).unwrap(), "<Speed></Speed>");
+        assert_eq!(args_to_xml([]).unwrap(), "");
+    }
+
+    #[test]
+    fn names_that_would_break_the_xml_are_refused() {
+        for name in ["", "1st", "-a", ".a", "a b", "a>", "a/b", "<x>", "Ä"] {
+            assert!(args_to_xml([(name, "v")]).is_err(), "{:?}", name);
+        }
+        for name in ["InstanceID", "_x", "A_ARG_TYPE.x-1"] {
+            assert!(args_to_xml([(name, "v")]).is_ok(), "{:?}", name);
+        }
     }
 }
