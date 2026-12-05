@@ -13,8 +13,9 @@ use futures_core::stream::Stream;
 use genawaiter::sync::{Co, Gen};
 use http_body_util::Empty;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use std::time::Duration;
 #[cfg(feature = "subscribe")]
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 
 use http::{uri::PathAndQuery, Request, Uri};
 use roxmltree::{Document, Node};
@@ -172,7 +173,7 @@ impl Service {
         url: &Uri,
         callback: &str,
         timeout_secs: u32,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<Duration>)> {
         use bytes::Bytes;
         use http_body_util::Empty;
 
@@ -198,8 +199,9 @@ impl Service {
             .to_str()
             .map_err(|_| Error::ParseError("SID header contained non-visible ASCII bytes"))?
             .to_string();
+        let granted = granted_timeout(response.headers(), timeout_secs);
 
-        Ok(sid)
+        Ok((sid, granted))
     }
 
     /// Subscribe for state variable changes.
@@ -235,7 +237,11 @@ impl Service {
     ) -> Result<(String, impl Stream<Item = Result<HashMap<String, String>>>)> {
         use futures_util::TryStreamExt;
 
-        let (sid, events) = self.subscribe_events(url, timeout_secs).await?;
+        let (listener, callback) = event_listener(url).await?;
+        let (sid, _) = self
+            .make_subscribe_request(url, &callback, timeout_secs)
+            .await?;
+        let events = Gen::new(move |co: Co<Result<_>>| subscribe_stream(listener, None, co));
         Ok((sid, events.map_ok(|event| event.variables)))
     }
 
@@ -245,6 +251,12 @@ impl Service {
     /// `seq` tells lost events: the device counts its events from 0, so a gap means
     /// that one or more didn't arrive (and the state may have to be read again with an
     /// action, e.g. `GetTransportInfo`).
+    ///
+    /// The stream also keeps the subscription alive: while it is polled, it renews the
+    /// subscription at half the timeout the device granted (devices may grant less than
+    /// `timeout_secs`). If a renewal fails, the stream yields the error and renews no
+    /// more; subscribe again then (a `412 Precondition Failed` means the device has
+    /// already dropped the subscription). Without polling, nothing is renewed.
     ///
     /// # Example usage:
     /// ```rust,no_run
@@ -266,21 +278,19 @@ impl Service {
         url: &Uri,
         timeout_secs: u32,
     ) -> Result<(String, impl Stream<Item = Result<Event>>)> {
-        // The address the device reaches us at; the first private IPv4 address if
-        // the route can't be found.
-        let ip = match utils::local_addr_for(url).await {
-            Ok(ip) => ip,
-            Err(_) => std::net::IpAddr::V4(*utils::get_local_addr()?.ip()),
-        };
-        let listener = TcpListener::bind((ip, 0)).await?;
-
-        let addr = format!("http://{}", listener.local_addr()?);
-
-        let sid = self
-            .make_subscribe_request(url, &addr, timeout_secs)
+        let (listener, callback) = event_listener(url).await?;
+        let (sid, granted) = self
+            .make_subscribe_request(url, &callback, timeout_secs)
             .await?;
-
-        let stream = Gen::new(move |co: Co<Result<_>>| subscribe_stream(listener, co));
+        let renewal = Renewal {
+            service: self.clone(),
+            url: url.clone(),
+            sid: sid.clone(),
+            timeout_secs,
+            granted,
+        };
+        let stream =
+            Gen::new(move |co: Co<Result<_>>| subscribe_stream(listener, Some(renewal), co));
 
         Ok((sid, stream))
     }
@@ -289,6 +299,12 @@ impl Service {
     ///
     /// When the sid is invalid, the control point will respond with a `412 Preconditition failed`.
     pub async fn renew_subscription(&self, url: &Uri, sid: &str, timeout_secs: u32) -> Result<()> {
+        self.renew(url, sid, timeout_secs).await.map(|_| ())
+    }
+
+    /// Renews a subscription and returns the timeout the device granted (`None`:
+    /// infinite).
+    async fn renew(&self, url: &Uri, sid: &str, timeout_secs: u32) -> Result<Option<Duration>> {
         let req = Request::builder()
             .uri(self.event_sub_url(url))
             .method("SUBSCRIBE")
@@ -296,13 +312,13 @@ impl Service {
             .header("TIMEOUT", format!("Second-{timeout_secs}"))
             .body(Empty::<Bytes>::new())
             .expect("infallible");
-        Client::builder(TokioExecutor::new())
+        let response = Client::builder(TokioExecutor::new())
             .build_http()
             .request(req)
             .await?
             .err_if_not_200()?;
 
-        Ok(())
+        Ok(granted_timeout(response.headers(), timeout_secs))
     }
 
     /// Unsubscribe from further event notifications.
@@ -359,6 +375,65 @@ pub struct Event {
     pub variables: HashMap<String, String>,
 }
 
+/// What a subscription stream needs to renew its subscription.
+#[cfg(feature = "subscribe")]
+struct Renewal {
+    service: Service,
+    url: Uri,
+    sid: String,
+    timeout_secs: u32,
+    /// The timeout the device granted last; `None`: infinite, never renewed.
+    granted: Option<Duration>,
+}
+
+/// When to renew a subscription the device granted `granted` for: halfway, but not
+/// more often than once a second.
+#[cfg(feature = "subscribe")]
+fn renewal_time(granted: Duration) -> Instant {
+    Instant::now() + (granted / 2).max(Duration::from_secs(1))
+}
+
+/// How long a renewal may take before it counts as failed.
+#[cfg(feature = "subscribe")]
+const RENEWAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Binds the listener for a subscription's events, on the local address the device at
+/// `url` can reach, and returns it with its callback URL.
+#[cfg(feature = "subscribe")]
+async fn event_listener(url: &Uri) -> Result<(TcpListener, String)> {
+    // The address the device reaches us at; the first private IPv4 address if the
+    // route can't be found.
+    let ip = match utils::local_addr_for(url).await {
+        Ok(ip) => ip,
+        Err(_) => std::net::IpAddr::V4(*utils::get_local_addr()?.ip()),
+    };
+    let listener = TcpListener::bind((ip, 0)).await?;
+    let callback = format!("http://{}", listener.local_addr()?);
+    Ok((listener, callback))
+}
+
+/// The timeout a device granted in its answer to a `SUBSCRIBE` (`TIMEOUT: Second-1800`
+/// or `Second-infinite`); `None`: infinite. A missing or unreadable header counts as
+/// the requested timeout.
+fn granted_timeout(headers: &http::HeaderMap, requested_secs: u32) -> Option<Duration> {
+    let requested = Some(Duration::from_secs(requested_secs.into()));
+    let Some(value) = headers.get("timeout").and_then(|v| v.to_str().ok()) else {
+        return requested;
+    };
+    let value = value.trim();
+    match value.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("Second-") => {
+            let secs = &value[7..];
+            if secs.eq_ignore_ascii_case("infinite") {
+                None
+            } else {
+                secs.parse().ok().map(Duration::from_secs).or(requested)
+            }
+        }
+        _ => requested,
+    }
+}
+
 /// The largest event body accepted; a `LastChange` with metadata is a few kilobytes.
 #[cfg(feature = "subscribe")]
 const MAX_EVENT_BODY: usize = 1 << 20;
@@ -370,7 +445,12 @@ const MAX_EVENT_BODY: usize = 1 << 20;
 /// requests per connection), and all connections at once, so a device that keeps one
 /// open doesn't hold up the others.
 #[cfg(feature = "subscribe")]
-async fn subscribe_stream(listener: TcpListener, co: Co<Result<Event>>) {
+async fn subscribe_stream(
+    listener: TcpListener,
+    mut renewal: Option<Renewal>,
+    co: Co<Result<Event>>,
+) {
+    use futures_util::future::{BoxFuture, FutureExt};
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -378,8 +458,38 @@ async fn subscribe_stream(listener: TcpListener, co: Co<Result<Event>>) {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut connections = FuturesUnordered::new();
+    // Renewals run beside the connections, so a slow device doesn't hold up events.
+    let mut renewing: Option<BoxFuture<'static, Result<Option<Duration>>>> = None;
+    let mut renew_at = renewal.as_ref().and_then(|r| r.granted).map(renewal_time);
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(renew_at.unwrap_or_else(Instant::now)), if renew_at.is_some() && renewing.is_none() => {
+                if let Some(r) = &renewal {
+                    let (service, url, sid, secs) = (r.service.clone(), r.url.clone(), r.sid.clone(), r.timeout_secs);
+                    renewing = Some(async move {
+                        match tokio::time::timeout(RENEWAL_TIMEOUT, service.renew(&url, &sid, secs)).await {
+                            Ok(result) => result,
+                            Err(_) => Err(Error::ParseError("subscription renewal timed out")),
+                        }
+                    }.boxed());
+                }
+            }
+            result = async { renewing.as_mut().expect("guarded").await }, if renewing.is_some() => {
+                renewing = None;
+                match result {
+                    Ok(granted) => {
+                        if let Some(r) = renewal.as_mut() {
+                            r.granted = granted;
+                        }
+                        renew_at = granted.map(renewal_time);
+                    }
+                    Err(e) => {
+                        renewal = None;
+                        renew_at = None;
+                        co.yield_(Err(e)).await;
+                    }
+                }
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     let tx = tx.clone();
@@ -503,7 +613,7 @@ mod notify_tests {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let mut events = Box::pin(Gen::new(move |co| subscribe_stream(listener, co)));
+            let mut events = Box::pin(Gen::new(move |co| subscribe_stream(listener, None, co)));
             while let Some(event) = events.next().await {
                 if tx.send(event).is_err() {
                     break;
@@ -637,7 +747,7 @@ mod notify_tests {
             conn.write_all(notify(headers, BODY).as_bytes())
                 .await
                 .unwrap();
-            assert_eq!(status(&mut conn).await, expected, "{headers:?}");
+            assert_eq!(status(&mut conn).await, expected, "{:?}", headers);
         }
         assert!(events.try_recv().is_err(), "no event expected");
     }
@@ -657,5 +767,184 @@ mod notify_tests {
             next(&mut events).await.unwrap().variables["LastChange"],
             "x"
         );
+    }
+}
+
+#[cfg(all(test, feature = "subscribe"))]
+mod renewal_tests {
+    use super::{granted_timeout, Service};
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use http::{HeaderMap, Request, Response, StatusCode, Uri};
+    use http_body_util::Empty;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// A SUBSCRIBE the fake device received: its SID and CALLBACK headers.
+    #[derive(Debug, Clone)]
+    struct Subscribe {
+        sid: Option<String>,
+        callback: Option<String>,
+    }
+
+    /// A device whose event URL answers SUBSCRIBE with `uuid:sub-1` and a timeout of
+    /// `granted_secs`, renewals with `renewal_status`, and that sends an initial event
+    /// to the callback of a new subscription.
+    async fn fake_device(
+        granted_secs: u32,
+        renewal_status: StatusCode,
+    ) -> (Uri, Arc<Mutex<Vec<Subscribe>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Uri = format!("http://{}/desc.xml", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let recorded = recorded.clone();
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        let header = |name: &str| {
+                            req.headers()
+                                .get(name)
+                                .map(|v| v.to_str().unwrap().to_string())
+                        };
+                        let subscribe = Subscribe {
+                            sid: header("SID"),
+                            callback: header("CALLBACK"),
+                        };
+                        recorded.lock().unwrap().push(subscribe.clone());
+                        let status = if subscribe.sid.is_some() {
+                            renewal_status
+                        } else {
+                            StatusCode::OK
+                        };
+                        if let Some(callback) = subscribe.callback {
+                            tokio::spawn(send_initial_event(callback));
+                        }
+                        let response = Response::builder()
+                            .status(status)
+                            .header("SID", "uuid:sub-1")
+                            .header("TIMEOUT", format!("Second-{granted_secs}"))
+                            .body(Empty::<Bytes>::new())
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        (url, seen)
+    }
+
+    /// Sends event 0 to a callback given as `<http://host:port>`.
+    async fn send_initial_event(callback: String) {
+        // Give the subscriber time to receive its SID first, as a device would.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let addr = callback
+            .trim_start_matches("<http://")
+            .trim_end_matches('>')
+            .trim_end_matches('/');
+        let body = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>initial</LastChange></e:property></e:propertyset>"#;
+        let request = format!(
+            "NOTIFY / HTTP/1.1\r\nHOST: {addr}\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: uuid:sub-1\r\nSEQ: 0\r\nCONTENT-LENGTH: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        // Keep the connection until the answer is read.
+        let mut buf = [0u8; 256];
+        let _ = tokio::io::AsyncReadExt::read(&mut conn, &mut buf).await;
+    }
+
+    fn avtransport() -> Service {
+        let xml = "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><serviceId>urn:upnp-org:serviceId:AVTransport</serviceId><SCPDURL>/scpd.xml</SCPDURL><controlURL>/ctl</controlURL><eventSubURL>/evt</eventSubURL></service>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        Service::from_xml(doc.root_element()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_stream_gets_the_initial_event_and_renews_at_half_the_granted_time() {
+        let (url, seen) = fake_device(2, StatusCode::OK).await;
+        let (sid, events) = avtransport().subscribe_events(&url, 300).await.unwrap();
+        assert_eq!(sid, "uuid:sub-1");
+        let mut events = Box::pin(events);
+
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (first.seq, first.variables["LastChange"].as_str()),
+            (Some(0), "initial")
+        );
+
+        // Granted 2 s: renewals after 1 s and 2 s. Keep polling meanwhile.
+        let _ = tokio::time::timeout(Duration::from_millis(2500), events.next()).await;
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen[0].callback.is_some() && seen[0].sid.is_none(),
+            "{:?}",
+            seen
+        );
+        let renewals: Vec<_> = seen[1..].iter().collect();
+        assert_eq!(renewals.len(), 2, "{:?}", seen);
+        assert!(renewals
+            .iter()
+            .all(|r| r.sid.as_deref() == Some("uuid:sub-1") && r.callback.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_renewal_is_an_error_in_the_stream() {
+        let (url, _) = fake_device(2, StatusCode::PRECONDITION_FAILED).await;
+        let (_, events) = avtransport().subscribe_events(&url, 300).await.unwrap();
+        let mut events = Box::pin(events);
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.is_ok());
+        let second = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(second.is_err(), "{:?}", second);
+    }
+
+    #[tokio::test]
+    async fn subscribe_does_not_renew() {
+        let (url, seen) = fake_device(2, StatusCode::OK).await;
+        let (_, events) = avtransport().subscribe(&url, 300).await.unwrap();
+        let mut events = Box::pin(events);
+        let _ = tokio::time::timeout(Duration::from_millis(2500), async {
+            while events.next().await.is_some() {}
+        })
+        .await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn granted_timeouts() {
+        let headers = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("TIMEOUT", value.parse().unwrap());
+            headers
+        };
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(granted_timeout(&headers("Second-1800"), 300), secs(1800));
+        assert_eq!(granted_timeout(&headers("second-60"), 300), secs(60));
+        assert_eq!(granted_timeout(&headers(" Second-infinite "), 300), None);
+        assert_eq!(granted_timeout(&headers("Second-x"), 300), secs(300));
+        assert_eq!(granted_timeout(&headers("Minute-5"), 300), secs(300));
+        assert_eq!(granted_timeout(&HeaderMap::new(), 300), secs(300));
     }
 }

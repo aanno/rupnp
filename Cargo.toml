@@ -18,7 +18,7 @@ full_device_spec = [] # store and expose the full DeviceSpec properties
 subscribe = ["dep:tokio", "dep:genawaiter", "dep:if-addrs", "futures-util/alloc", "hyper/server", "hyper-util/tokio"] # event notifications & state variable changes
 
 [dependencies]
-tokio = { version = "1.0", features = ["net", "sync", "macros"], optional = true }
+tokio = { version = "1.0", features = ["net", "sync", "macros", "time"], optional = true }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }
 genawaiter = { version = "0.99", default-features = false, features = ["futures03"], optional = true }
