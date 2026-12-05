@@ -15,10 +15,10 @@ rust-version = "1.75"
 default = ["subscribe"]
 
 full_device_spec = [] # store and expose the full DeviceSpec properties
-subscribe = ["dep:tokio", "dep:genawaiter", "dep:if-addrs"] # event notifications & state variable changes
+subscribe = ["dep:tokio", "dep:genawaiter", "dep:if-addrs", "futures-util/alloc", "hyper/server", "hyper-util/tokio"] # event notifications & state variable changes
 
 [dependencies]
-tokio = { version = "1.0", features = ["net", "io-util"], optional = true }
+tokio = { version = "1.0", features = ["net", "sync", "macros"], optional = true }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }
 genawaiter = { version = "0.99", default-features = false, features = ["futures03"], optional = true }
@@ -32,7 +32,7 @@ bytes = "1.0"
 http-body-util = "0.1.3"
 
 [dev-dependencies]
-tokio = { version = "1.0", features = ["macros", "fs", "rt-multi-thread"] }
+tokio = { version = "1.0", features = ["macros", "fs", "rt-multi-thread", "io-util", "time"] }
 futures = "0.3"
 anyhow = "1.0"
 

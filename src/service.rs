@@ -14,10 +14,7 @@ use genawaiter::sync::{Co, Gen};
 use http_body_util::Empty;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 #[cfg(feature = "subscribe")]
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-};
+use tokio::net::TcpListener;
 
 use http::{uri::PathAndQuery, Request, Uri};
 use roxmltree::{Document, Node};
@@ -297,19 +294,6 @@ impl Service {
 }
 
 #[cfg(feature = "subscribe")]
-macro_rules! yield_try {
-    ( $co:expr => $expr:expr ) => {
-        match $expr {
-            Ok(val) => val,
-            Err(e) => {
-                $co.yield_(Err(e.into())).await;
-                continue;
-            }
-        }
-    };
-}
-
-#[cfg(feature = "subscribe")]
 fn propertyset_to_map(input: &str) -> Result<HashMap<String, String>, roxmltree::Error> {
     let doc = Document::parse(input)?;
     let hashmap: HashMap<String, String> = doc
@@ -325,39 +309,263 @@ fn propertyset_to_map(input: &str) -> Result<HashMap<String, String>, roxmltree:
     Ok(hashmap)
 }
 
+/// The largest event body accepted; a `LastChange` with metadata is a few kilobytes.
+#[cfg(feature = "subscribe")]
+const MAX_EVENT_BODY: usize = 1 << 20;
+
+/// Serves the event notifications (GENA `NOTIFY` requests) a device sends to `listener`,
+/// yielding the state variables of each.
+///
+/// Every connection is served as HTTP/1.1 (`Content-Length` or chunked bodies, several
+/// requests per connection), and all connections at once, so a device that keeps one
+/// open doesn't hold up the others.
 #[cfg(feature = "subscribe")]
 async fn subscribe_stream(listener: TcpListener, co: Co<Result<HashMap<String, String>>>) {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut connections = FuturesUnordered::new();
     loop {
-        let (mut stream, _) = yield_try!(co => listener.accept().await);
-        let mut lines = BufReader::new(&mut stream).lines();
-
-        let mut input = String::new();
-        let mut is_xml = false;
-
-        // sometimes the xml is on one line, sometimes on multiple ones.
-        // we dont care about the http stuff before the "<e:propertyset>"
-        while let Ok(Some(line)) = lines.next_line().await {
-            if is_xml || line.starts_with("<e:propertyset") {
-                input.push_str(&line);
-                is_xml = true;
-            }
-
-            if line.ends_with("</e:propertyset>") {
-                break;
-            };
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let tx = tx.clone();
+                    let service = service_fn(move |req| handle_notify(req, tx.clone()));
+                    connections.push(
+                        http1::Builder::new().serve_connection(TokioIo::new(stream), service),
+                    );
+                }
+                Err(e) => co.yield_(Err(e.into())).await,
+            },
+            // A connection ended (or failed: the device's problem, nothing to report).
+            Some(_) = connections.next(), if !connections.is_empty() => {}
+            Some(event) = rx.recv() => co.yield_(event).await,
         }
-
-        let response = "HTTP/1.1 200 OK\r\n\r\n";
-        let _ = stream.write_all(response.as_bytes()).await;
-
-        let hashmap = yield_try!(co => propertyset_to_map(&input));
-
-        co.yield_(Ok(hashmap)).await;
     }
+}
+
+/// Answers one `NOTIFY` request and passes its result on to the stream.
+#[cfg(feature = "subscribe")]
+async fn handle_notify(
+    req: Request<hyper::body::Incoming>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<HashMap<String, String>>>,
+) -> Result<hyper::Response<Empty<Bytes>>, std::convert::Infallible> {
+    let status = match parse_notify(req).await {
+        Ok(variables) => {
+            let _ = tx.send(Ok(variables));
+            http::StatusCode::OK
+        }
+        Err((status, error)) => {
+            if let Some(error) = error {
+                let _ = tx.send(Err(error));
+            }
+            status
+        }
+    };
+    let response = hyper::Response::builder()
+        .status(status)
+        .body(Empty::new())
+        .expect("infallible");
+    Ok(response)
+}
+
+/// Checks a `NOTIFY` request as UPnP Device Architecture 1.1, section 4.3.2 says, and
+/// reads its state variables. On failure: the status to answer, and an error for the
+/// stream if the device sent an event that couldn't be read.
+#[cfg(feature = "subscribe")]
+async fn parse_notify(
+    req: Request<hyper::body::Incoming>,
+) -> Result<HashMap<String, String>, (http::StatusCode, Option<Error>)> {
+    use http::StatusCode;
+    use http_body_util::{BodyExt, Limited};
+
+    if req.method().as_str() != "NOTIFY" {
+        return Err((StatusCode::METHOD_NOT_ALLOWED, None));
+    }
+    let header = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+    };
+    match (header("NT"), header("NTS"), header("SID")) {
+        (Some(nt), Some(nts), Some(_))
+            if nt.eq_ignore_ascii_case("upnp:event")
+                && nts.eq_ignore_ascii_case("upnp:propchange") => {}
+        (None, _, _) | (_, None, _) => return Err((StatusCode::BAD_REQUEST, None)),
+        _ => return Err((StatusCode::PRECONDITION_FAILED, None)),
+    }
+
+    let body = match Limited::new(req.into_body(), MAX_EVENT_BODY)
+        .collect()
+        .await
+    {
+        Ok(body) => body.to_bytes(),
+        Err(_) => {
+            let error = Error::ParseError("event body unreadable or too large");
+            return Err((StatusCode::BAD_REQUEST, Some(error)));
+        }
+    };
+    let variables = std::str::from_utf8(&body)
+        .map_err(Error::from)
+        .and_then(|text| propertyset_to_map(text).map_err(Error::from));
+    variables.map_err(|error| (StatusCode::BAD_REQUEST, Some(error)))
 }
 
 fn replace_url_path(url: &Uri, path: &PathAndQuery) -> Uri {
     let mut parts = url.clone().into_parts();
     parts.path_and_query = Some(path.clone());
     Uri::from_parts(parts).expect("infallible")
+}
+
+#[cfg(all(test, feature = "subscribe"))]
+mod notify_tests {
+    use super::subscribe_stream;
+    use futures_util::StreamExt;
+    use genawaiter::sync::Gen;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    type Events = UnboundedReceiver<crate::Result<HashMap<String, String>>>;
+
+    const BODY: &str = r#"<?xml version="1.0"?><e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>x</LastChange></e:property></e:propertyset>"#;
+
+    /// Serves events on a fresh listener; returns its address and what the stream yields.
+    async fn serve() -> (SocketAddr, Events) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut events = Box::pin(Gen::new(move |co| subscribe_stream(listener, co)));
+            while let Some(event) = events.next().await {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    fn notify(headers: &str, body: &str) -> String {
+        format!(
+            "NOTIFY / HTTP/1.1\r\nHOST: x\r\nCONTENT-TYPE: text/xml\r\n{headers}CONTENT-LENGTH: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    const GENA: &str = "NT: upnp:event\r\nNTS: upnp:propchange\r\nSID: uuid:1\r\nSEQ: 0\r\n";
+
+    /// Reads one response head from the connection and returns its status code.
+    async fn status(conn: &mut TcpStream) -> u16 {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut byte))
+                .await
+                .expect("response in time")
+                .unwrap();
+            assert_eq!(read, 1, "connection closed before the response");
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        head.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    async fn next(events: &mut Events) -> crate::Result<HashMap<String, String>> {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("event in time")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn xml_on_one_line_without_a_line_break() {
+        let (addr, mut events) = serve().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
+        assert_eq!(status(&mut conn).await, 200);
+        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+    }
+
+    #[tokio::test]
+    async fn chunked_bodies() {
+        let (addr, mut events) = serve().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let (first, second) = BODY.split_at(40);
+        let request = format!(
+            "NOTIFY / HTTP/1.1\r\nHOST: x\r\n{GENA}TRANSFER-ENCODING: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+            first.len(),
+            second.len()
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        assert_eq!(status(&mut conn).await, 200);
+        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+    }
+
+    #[tokio::test]
+    async fn several_events_on_one_connection() {
+        let (addr, mut events) = serve().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        for value in ["a", "b"] {
+            let body = BODY.replace(">x<", &format!(">{value}<"));
+            conn.write_all(notify(GENA, &body).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(status(&mut conn).await, 200);
+            assert_eq!(next(&mut events).await.unwrap()["LastChange"], value);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_connection_does_not_block_others() {
+        let (addr, mut events) = serve().await;
+        // Opened first, with half a request, and left so.
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"NOTIFY / HTTP/1.1\r\nHOST: x\r\n")
+            .await
+            .unwrap();
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
+        assert_eq!(status(&mut conn).await, 200);
+        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+    }
+
+    #[tokio::test]
+    async fn requests_that_are_no_events_are_refused() {
+        let (addr, mut events) = serve().await;
+        for (headers, expected) in [
+            // No NT: 400; a wrong NTS or no SID: 412 (UDA 1.1, 4.3.2).
+            ("NTS: upnp:propchange\r\nSID: uuid:1\r\n", 400),
+            ("NT: upnp:event\r\nNTS: upnp:other\r\nSID: uuid:1\r\n", 412),
+            ("NT: upnp:event\r\nNTS: upnp:propchange\r\n", 412),
+        ] {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            conn.write_all(notify(headers, BODY).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(status(&mut conn).await, expected, "{headers:?}");
+        }
+        assert!(events.try_recv().is_err(), "no event expected");
+    }
+
+    #[tokio::test]
+    async fn broken_xml_is_an_error_and_the_stream_goes_on() {
+        let (addr, mut events) = serve().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(notify(GENA, "<e:propertyset>").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(status(&mut conn).await, 400);
+        assert!(next(&mut events).await.is_err());
+        conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
+        assert_eq!(status(&mut conn).await, 200);
+        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+    }
 }
