@@ -176,14 +176,19 @@ impl Service {
             .header("SOAPAction", soap_action)
             .body(body)
             .expect("infallible");
-        let doc = Client::builder(TokioExecutor::new())
+        let response = Client::builder(TokioExecutor::new())
             .build_http()
             .request(request)
-            .await?
-            .err_if_not_200()?
-            .into_body()
-            .bytes()
             .await?;
+        let status = response.status();
+        let doc = response.into_body().bytes().await?;
+        if status != 200 {
+            // Devices report a failed action as `500 Internal Server Error` with a SOAP
+            // fault that carries the UPnP error code (UDA 1.1, 3.2.2); return that.
+            return Err(fault_of(&doc)
+                .map(Error::from)
+                .unwrap_or(Error::HttpErrorCode(status)));
+        }
         let doc = std::str::from_utf8(&doc)?;
 
         let document = Document::parse(doc)?;
@@ -628,6 +633,17 @@ async fn parse_notify(
     }
 }
 
+/// The UPnP error in the SOAP fault of a failed action's response body, if there is one.
+fn fault_of(body: &[u8]) -> Option<UPnPError> {
+    let document = Document::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let body = utils::find_root(&document, "Body", "UPnP Response").ok()?;
+    let fault = body.first_element_child()?;
+    if !fault.tag_name().name().eq_ignore_ascii_case("Fault") {
+        return None;
+    }
+    UPnPError::from_fault_node(fault).ok()
+}
+
 /// The arguments of an action as XML elements, with escaped values.
 fn args_to_xml<'a>(args: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<String> {
     let mut xml = String::new();
@@ -1050,5 +1066,82 @@ mod args_tests {
         for name in ["InstanceID", "_x", "A_ARG_TYPE.x-1"] {
             assert!(args_to_xml([(name, "v")]).is_ok(), "{:?}", name);
         }
+    }
+}
+
+#[cfg(all(test, feature = "subscribe"))]
+mod fault_tests {
+    use super::Service;
+    use crate::Error;
+    use bytes::Bytes;
+    use http::{Response, StatusCode, Uri};
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    /// A device whose control URL answers every action with `status` and `body`.
+    async fn device(status: StatusCode, body: &'static str) -> Uri {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/desc.xml", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |_req| async move {
+                    let response = Response::builder()
+                        .status(status)
+                        .body(Full::new(Bytes::from_static(body.as_bytes())))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        url
+    }
+
+    fn avtransport() -> Service {
+        let xml = "<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><serviceId>urn:upnp-org:serviceId:AVTransport</serviceId><SCPDURL>/scpd.xml</SCPDURL><controlURL>/ctl</controlURL><eventSubURL>/evt</eventSubURL></service>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        Service::from_xml(doc.root_element()).unwrap()
+    }
+
+    // As libupnp answers a failed action (here: Play while no media is set).
+    const FAULT: &str = r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode><errorDescription>Transition not available</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+
+    #[tokio::test]
+    async fn a_failed_action_gives_its_upnp_error() {
+        let url = device(StatusCode::INTERNAL_SERVER_ERROR, FAULT).await;
+        match avtransport()
+            .action_with_args(&url, "Play", [("InstanceID", "0"), ("Speed", "1")])
+            .await
+        {
+            Err(Error::UPnPError(e)) => assert_eq!(e.err_code(), 701),
+            other => panic!("expected UPnP error 701, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_without_a_fault_stays_an_http_error() {
+        let url = device(StatusCode::INTERNAL_SERVER_ERROR, "oops").await;
+        match avtransport().action(&url, "Play", "").await {
+            Err(Error::HttpErrorCode(status)) => assert_eq!(status, 500),
+            other => panic!("expected HTTP 500, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_successful_action_gives_its_values() {
+        let body = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse></s:Body></s:Envelope>"#;
+        let url = device(StatusCode::OK, body).await;
+        let values = avtransport()
+            .action(&url, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+            .await
+            .unwrap();
+        assert_eq!(values["CurrentTransportState"], "PLAYING");
     }
 }
