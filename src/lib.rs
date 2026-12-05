@@ -59,6 +59,8 @@ pub mod utils;
 pub use device::{Device, DeviceSpec};
 pub use discovery::{discover, discover_with_properties};
 pub use error::Error;
+#[cfg(feature = "subscribe")]
+pub use service::Event;
 pub use service::Service;
 
 pub use http;

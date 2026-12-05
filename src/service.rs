@@ -208,6 +208,8 @@ impl Service {
     /// responses.
     ///
     /// Each response is a [HashMap](std::collections::HashMap) of the state variables.
+    /// [`subscribe_events`](Service::subscribe_events) also gives each event's `SID` and
+    /// `SEQ`, which tell lost events.
     ///
     /// # Example usage:
     /// ```rust,no_run
@@ -231,6 +233,39 @@ impl Service {
         url: &Uri,
         timeout_secs: u32,
     ) -> Result<(String, impl Stream<Item = Result<HashMap<String, String>>>)> {
+        use futures_util::TryStreamExt;
+
+        let (sid, events) = self.subscribe_events(url, timeout_secs).await?;
+        Ok((sid, events.map_ok(|event| event.variables)))
+    }
+
+    /// Subscribe for state variable changes, with each event's `SID` and `SEQ`.
+    ///
+    /// Like [`subscribe`](Service::subscribe), but the stream yields [`Event`]s. Their
+    /// `seq` tells lost events: the device counts its events from 0, so a gap means
+    /// that one or more didn't arrive (and the state may have to be read again with an
+    /// action, e.g. `GetTransportInfo`).
+    ///
+    /// # Example usage:
+    /// ```rust,no_run
+    /// # use futures::prelude::*;
+    /// # async fn subscribe_example() -> Result<(), rupnp::Error> {
+    /// # let device: rupnp::Device = unimplemented!();
+    /// # let service: rupnp::Service = unimplemented!();
+    /// let (_sid, stream) = service.subscribe_events(device.url(), 300).await?;
+    ///
+    /// while let Some(event) = stream.try_next().await? {
+    ///     println!("event {:?} of {}: {:?}", event.seq, event.sid, event.variables);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "subscribe")]
+    pub async fn subscribe_events(
+        &self,
+        url: &Uri,
+        timeout_secs: u32,
+    ) -> Result<(String, impl Stream<Item = Result<Event>>)> {
         // The address the device reaches us at; the first private IPv4 address if
         // the route can't be found.
         let ip = match utils::local_addr_for(url).await {
@@ -309,18 +344,33 @@ fn propertyset_to_map(input: &str) -> Result<HashMap<String, String>, roxmltree:
     Ok(hashmap)
 }
 
+/// One event notification (a GENA `NOTIFY` request) of a subscription.
+#[cfg(feature = "subscribe")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Event {
+    /// The subscription the event belongs to (its `SID` header).
+    pub sid: String,
+    /// The event key (its `SEQ` header): 0 for the first event of a subscription, then
+    /// one more per event (after 4294967295, 1 again). `None` if the device sent none
+    /// or an invalid one.
+    pub seq: Option<u32>,
+    /// The evented state variables and their values.
+    pub variables: HashMap<String, String>,
+}
+
 /// The largest event body accepted; a `LastChange` with metadata is a few kilobytes.
 #[cfg(feature = "subscribe")]
 const MAX_EVENT_BODY: usize = 1 << 20;
 
 /// Serves the event notifications (GENA `NOTIFY` requests) a device sends to `listener`,
-/// yielding the state variables of each.
+/// yielding each as an [`Event`].
 ///
 /// Every connection is served as HTTP/1.1 (`Content-Length` or chunked bodies, several
 /// requests per connection), and all connections at once, so a device that keeps one
 /// open doesn't hold up the others.
 #[cfg(feature = "subscribe")]
-async fn subscribe_stream(listener: TcpListener, co: Co<Result<HashMap<String, String>>>) {
+async fn subscribe_stream(listener: TcpListener, co: Co<Result<Event>>) {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -351,11 +401,11 @@ async fn subscribe_stream(listener: TcpListener, co: Co<Result<HashMap<String, S
 #[cfg(feature = "subscribe")]
 async fn handle_notify(
     req: Request<hyper::body::Incoming>,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<HashMap<String, String>>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<Event>>,
 ) -> Result<hyper::Response<Empty<Bytes>>, std::convert::Infallible> {
     let status = match parse_notify(req).await {
-        Ok(variables) => {
-            let _ = tx.send(Ok(variables));
+        Ok(event) => {
+            let _ = tx.send(Ok(event));
             http::StatusCode::OK
         }
         Err((status, error)) => {
@@ -373,12 +423,12 @@ async fn handle_notify(
 }
 
 /// Checks a `NOTIFY` request as UPnP Device Architecture 1.1, section 4.3.2 says, and
-/// reads its state variables. On failure: the status to answer, and an error for the
+/// reads its event. On failure: the status to answer, and an error for the
 /// stream if the device sent an event that couldn't be read.
 #[cfg(feature = "subscribe")]
 async fn parse_notify(
     req: Request<hyper::body::Incoming>,
-) -> Result<HashMap<String, String>, (http::StatusCode, Option<Error>)> {
+) -> Result<Event, (http::StatusCode, Option<Error>)> {
     use http::StatusCode;
     use http_body_util::{BodyExt, Limited};
 
@@ -391,13 +441,17 @@ async fn parse_notify(
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
     };
-    match (header("NT"), header("NTS"), header("SID")) {
-        (Some(nt), Some(nts), Some(_))
+    let sid = match (header("NT"), header("NTS"), header("SID")) {
+        (Some(nt), Some(nts), Some(sid))
             if nt.eq_ignore_ascii_case("upnp:event")
-                && nts.eq_ignore_ascii_case("upnp:propchange") => {}
+                && nts.eq_ignore_ascii_case("upnp:propchange") =>
+        {
+            sid.to_string()
+        }
         (None, _, _) | (_, None, _) => return Err((StatusCode::BAD_REQUEST, None)),
         _ => return Err((StatusCode::PRECONDITION_FAILED, None)),
-    }
+    };
+    let seq = header("SEQ").and_then(|seq| seq.parse().ok());
 
     let body = match Limited::new(req.into_body(), MAX_EVENT_BODY)
         .collect()
@@ -412,7 +466,14 @@ async fn parse_notify(
     let variables = std::str::from_utf8(&body)
         .map_err(Error::from)
         .and_then(|text| propertyset_to_map(text).map_err(Error::from));
-    variables.map_err(|error| (StatusCode::BAD_REQUEST, Some(error)))
+    match variables {
+        Ok(variables) => Ok(Event {
+            sid,
+            seq,
+            variables,
+        }),
+        Err(error) => Err((StatusCode::BAD_REQUEST, Some(error))),
+    }
 }
 
 fn replace_url_path(url: &Uri, path: &PathAndQuery) -> Uri {
@@ -423,17 +484,16 @@ fn replace_url_path(url: &Uri, path: &PathAndQuery) -> Uri {
 
 #[cfg(all(test, feature = "subscribe"))]
 mod notify_tests {
-    use super::subscribe_stream;
+    use super::{subscribe_stream, Event};
     use futures_util::StreamExt;
     use genawaiter::sync::Gen;
-    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    type Events = UnboundedReceiver<crate::Result<HashMap<String, String>>>;
+    type Events = UnboundedReceiver<crate::Result<Event>>;
 
     const BODY: &str = r#"<?xml version="1.0"?><e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>x</LastChange></e:property></e:propertyset>"#;
 
@@ -478,7 +538,7 @@ mod notify_tests {
         head.split(' ').nth(1).unwrap().parse().unwrap()
     }
 
-    async fn next(events: &mut Events) -> crate::Result<HashMap<String, String>> {
+    async fn next(events: &mut Events) -> crate::Result<Event> {
         tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("event in time")
@@ -491,7 +551,25 @@ mod notify_tests {
         let mut conn = TcpStream::connect(addr).await.unwrap();
         conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
         assert_eq!(status(&mut conn).await, 200);
-        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+        assert_eq!(
+            next(&mut events).await.unwrap().variables["LastChange"],
+            "x"
+        );
+    }
+
+    #[tokio::test]
+    async fn events_carry_their_sid_and_seq() {
+        let (addr, mut events) = serve().await;
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        for (seq, expected) in [("0", Some(0)), ("41", Some(41)), ("x", None)] {
+            let headers = GENA.replace("SEQ: 0", &format!("SEQ: {seq}"));
+            conn.write_all(notify(&headers, BODY).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(status(&mut conn).await, 200);
+            let event = next(&mut events).await.unwrap();
+            assert_eq!((event.sid.as_str(), event.seq), ("uuid:1", expected));
+        }
     }
 
     #[tokio::test]
@@ -506,7 +584,10 @@ mod notify_tests {
         );
         conn.write_all(request.as_bytes()).await.unwrap();
         assert_eq!(status(&mut conn).await, 200);
-        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+        assert_eq!(
+            next(&mut events).await.unwrap().variables["LastChange"],
+            "x"
+        );
     }
 
     #[tokio::test]
@@ -519,7 +600,10 @@ mod notify_tests {
                 .await
                 .unwrap();
             assert_eq!(status(&mut conn).await, 200);
-            assert_eq!(next(&mut events).await.unwrap()["LastChange"], value);
+            assert_eq!(
+                next(&mut events).await.unwrap().variables["LastChange"],
+                value
+            );
         }
     }
 
@@ -534,7 +618,10 @@ mod notify_tests {
         let mut conn = TcpStream::connect(addr).await.unwrap();
         conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
         assert_eq!(status(&mut conn).await, 200);
-        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+        assert_eq!(
+            next(&mut events).await.unwrap().variables["LastChange"],
+            "x"
+        );
     }
 
     #[tokio::test]
@@ -566,6 +653,9 @@ mod notify_tests {
         assert!(next(&mut events).await.is_err());
         conn.write_all(notify(GENA, BODY).as_bytes()).await.unwrap();
         assert_eq!(status(&mut conn).await, 200);
-        assert_eq!(next(&mut events).await.unwrap()["LastChange"], "x");
+        assert_eq!(
+            next(&mut events).await.unwrap().variables["LastChange"],
+            "x"
+        );
     }
 }
